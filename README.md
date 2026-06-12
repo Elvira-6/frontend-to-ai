@@ -1,4 +1,8 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# frontend-to-ai
+
+> 一个前端开发者的 AI 转型学习日记。From `<div>` to deep learning.
+
+基于 Next.js 16 + React 19 + TypeScript 构建。
 
 ## Getting Started
 

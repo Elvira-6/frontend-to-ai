@@ -1,4 +1,4 @@
-# Day 1：Next.js 入门 — AI Playground
+# Day 1：Next.js 入门 — frontend-to-ai
 
 基于 Next.js 16 + React 19 + TypeScript，接入 DeepSeek API 实现流式 AI 聊天。
 
