@@ -114,11 +114,10 @@ app/
   ──────────────────────────────────────────────────────────────────────────
   fetch("/api/chat",
     { messages, temperature })
-        ──────────── POST ───────────→
-                                       fetch("https://api.deepseek.com/...",
+    ──────────── POST ───────────→fetch("https://api.deepseek.com/...",
                                          { model, messages, stream: true, temperature })
-                                              ────────────→
-                                         ←─── SSE stream ────
+                                                    ──────────────────────→
+                                         ←─── SSE stream ───────────────
                                        new Response(r.body,
                                          { Content-Type: text/event-stream })
         ←─── SSE stream ────────────

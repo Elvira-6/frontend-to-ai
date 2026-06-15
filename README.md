@@ -44,3 +44,4 @@ Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/bui
 ## 学习日志
 
 - [Day 1](docs/day-1.md) — Next.js 入门：SSR/Hydration、App Router、SSE 流式、多轮对话、温度参数
+- [Day 2](docs/day-2.md) — 从手工 SSE 到 Vercel AI SDK：streamText、useChat、状态机、生产级对比

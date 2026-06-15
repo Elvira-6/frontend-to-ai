@@ -1,110 +1,60 @@
 "use client"
-import { useState, useRef } from "react"
 
-type Message = { role: "user" | "assistant"; content: string }
+import { useState } from "react"
+import { useChat } from "@ai-sdk/react"
+import { DefaultChatTransport } from "ai"
 
+/**
+ * AI Playground — 使用 Vercel AI SDK v6 的 useChat hook
+ *
+ * 相比之前手动管理 state/ref 的做法，useChat 提供了：
+ *   - messages           — 消息数组（每条消息有 id，React key 终于不用 index 了）
+ *   - sendMessage        — 发送新消息
+ *   - status             — 'submitted' | 'streaming' | 'ready' | 'error'
+ *   - error              — 错误对象
+ *   - stop               — 中止生成，对应旧的 controller.abort()
+ *   - regenerate         — 重试最后一条消息，对应旧的 handleRetry
+ */
 export default function Home() {
-  const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState("")
-  const [isLoading, setIsLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const [temperature, setTemperature] = useState(0.7)
-  const controllerRef = useRef<AbortController | null>(null)
 
-  /** 发送 / 重试 共用 */
-  async function send(messagesToSend: readonly Message[]) {
-    if (isLoading) return
-    setError(null)
-    setIsLoading(true)
+  const {
+    messages,
+    sendMessage,
+    regenerate,
+    stop,
+    status,
+    error,
+  } = useChat({
+    transport: new DefaultChatTransport({
+      api: "/api/chat",
+    }),
+  })
 
-    // 每次发送创建新的 AbortController
-    const controller = new AbortController()
-    controllerRef.current = controller
+  const isLoading = status === "submitted" || status === "streaming"
 
-    try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: messagesToSend, temperature }),
-        signal: controller.signal,
-      })
-
-      if (!res.ok) {
-        throw new Error(`请求失败 (${res.status})`)
-      }
-
-      // 流式读取
-      const reader = res.body!.getReader()
-      const dec = new TextDecoder()
-      let buf = ""
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buf += dec.decode(value, { stream: true })
-        const lines = buf.split("\n")
-        buf = lines.pop() || ""
-        for (const line of lines) {
-          if (!line.startsWith("data: ") || line === "data: [DONE]") continue
-          try {
-            const chunk = JSON.parse(line.slice(6)).choices[0].delta.content || ""
-            setMessages(prev => {
-              const copy = [...prev]
-              copy[copy.length - 1] = {
-                ...copy[copy.length - 1],
-                content: copy[copy.length - 1].content + chunk,
-              }
-              return copy
-            })
-          } catch { /* 忽略解析异常 */ }
-        }
-      }
-    } catch (e: unknown) {
-      if (e instanceof DOMException && e.name === "AbortError") {
-        // 用户主动中止 — 在消息末尾标记
-        setMessages(prev => {
-          const copy = [...prev]
-          const last = copy[copy.length - 1]
-          copy[copy.length - 1] = { ...last, content: last.content + " [已中止]" }
-          return copy
-        })
-      } else {
-        setError(e instanceof Error ? e.message : "未知错误")
-      }
-    } finally {
-      setIsLoading(false)
-      controllerRef.current = null
-    }
-  }
-
-  /** 发送新消息 */
+  /** 发送新消息（temperature 通过 body 选项传递） */
   function handleSend() {
     if (!input.trim() || isLoading) return
-    const userMsg: Message = { role: "user", content: input.trim() }
-    const assistantMsg: Message = { role: "assistant", content: "" }
-    const newMessages: Message[] = [...messages, userMsg, assistantMsg]
-    setMessages(newMessages)
+    sendMessage(
+      { text: input.trim() },
+      { body: { temperature } },
+    )
     setInput("")
-    send(newMessages)
   }
 
-  /** 重试：去掉最后一条 assistant 消息，重新发送 */
+  /** 重试最后一条消息（同样传递当前温度） */
   function handleRetry() {
-    if (isLoading) return
-    // 找到最后一条 user 消息的位置
-    const lastUserIdx = [...messages].reverse().findIndex(m => m.role === "user")
-    if (lastUserIdx === -1) return
-    const trimmed = messages.slice(0, messages.length - lastUserIdx)
-    // 去掉末尾可能残留的 assistant 空消息，追加新的空 assistant
-    const clean = trimmed.filter(m => !(m.role === "assistant" && m.content === ""))
-    const toSend: Message[] = [...clean, { role: "assistant" as const, content: "" }]
-    setMessages(toSend)
-    send(toSend)
+    regenerate({ body: { temperature } })
   }
 
-  /** 中止生成 */
-  function handleStop() {
-    controllerRef.current?.abort()
+  /** 提取消息的纯文本内容（AI SDK v6 用 parts 数组而非 content 字符串） */
+  function getMessageText(m: typeof messages[number]): string {
+    return m.parts
+      .filter((p): p is { type: "text"; text: string } => p.type === "text")
+      .map(p => p.text)
+      .join("")
   }
 
   return (
@@ -131,14 +81,18 @@ export default function Home() {
         {messages.length === 0 ? (
           <p className="text-zinc-400 text-center mt-24">发送消息开始对话</p>
         ) : (
-          messages.map((m, i) => (
-            <div key={i} className={`mb-3 flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+          messages.map(m => (
+            <div
+              key={m.id}
+              className={`mb-3 flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
+            >
               <div className={`max-w-[80%] rounded-lg px-4 py-2 whitespace-pre-wrap ${
                 m.role === "user"
                   ? "bg-blue-600 text-white"
                   : "bg-zinc-200 dark:bg-zinc-700 text-zinc-900 dark:text-zinc-100"
               }`}>
-                {m.content || (m.role === "assistant" && isLoading && i === messages.length - 1 ? "..." : "")}
+                {getMessageText(m) ||
+                  (m.role === "assistant" && isLoading && m === messages[messages.length - 1] ? "..." : "")}
               </div>
             </div>
           ))
@@ -148,8 +102,10 @@ export default function Home() {
       {/* 错误提示 */}
       {error && (
         <div className="flex items-center gap-3 mb-3 text-red-600 dark:text-red-400 text-sm">
-          <span>❌ {error}</span>
-          <button onClick={handleRetry} className="underline hover:no-underline">重试</button>
+          <span>❌ {error.message || "请求失败"}</span>
+          <button onClick={handleRetry} className="underline hover:no-underline">
+            重试
+          </button>
         </div>
       )}
 
@@ -164,7 +120,7 @@ export default function Home() {
           placeholder="输入消息..."
         />
         {isLoading ? (
-          <button onClick={handleStop}
+          <button onClick={stop}
             className="px-4 py-2 bg-red-600 text-white rounded hover:bg-red-700">
             ⏹ 停止
           </button>
@@ -174,8 +130,7 @@ export default function Home() {
             发送
           </button>
         )}
-        {/* 非加载状态下也有重试入口：最后一条是 user 消息时可用 */}
-        {!isLoading && messages.length > 0 && messages[messages.length - 1].role === "user" && (
+        {!isLoading && messages.length > 0 && (
           <button onClick={handleRetry}
             className="px-3 py-2 border rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm">
             重试
