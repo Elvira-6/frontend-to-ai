@@ -218,6 +218,186 @@ class ReActAgent:
         return None
 ```
 
+### 3.3.1 TS 手搓版：同样的逻辑，不同的语言
+
+把 Python 的 while 循环逐行翻译成 TypeScript。用 `generateText`（**不加 tools 参数**）模拟"裸调 LLM"，手动做正则解析、工具执行、history 管理——和书中一模一样的思路：
+
+```ts
+import { generateText } from "ai"
+import { deepseek } from "@ai-sdk/deepseek"
+
+const REACT_PROMPT = `
+你是一个能调用外部工具的智能助手。
+可用工具：
+{tools}
+
+请严格按以下格式回复：
+Thought: <你的思考过程>
+Action: <你要执行的操作>
+- Search[搜索词]    → 调用搜索工具
+- Finish[最终答案]  → 给出最终答案
+
+用户问题：{question}
+历史记录：{history}
+`
+
+class ReActAgent {
+  tools: Record<string, {
+    description: string
+    execute: (input: string) => Promise<string>
+  }> = {}
+  history: string[] = []
+  maxSteps = 5
+
+  registerTool(name: string, description: string, fn: (input: string) => Promise<string>) {
+    this.tools[name] = { description, execute: fn }
+  }
+
+  async run(question: string): Promise<string | null> {
+    this.history = []
+
+    for (let step = 0; step < this.maxSteps; step++) {
+      console.log(`--- Step ${step + 1} ---`)
+
+      // --- ① 格式化 Prompt ---
+      const toolsDesc = Object.entries(this.tools)
+        .map(([name, t]) => `- ${name}: ${t.description}`)
+        .join("\n")
+      const historyStr = this.history.join("\n")
+      const prompt = REACT_PROMPT
+        .replace("{tools}",     toolsDesc)
+        .replace("{question}",  question)
+        .replace("{history}",   historyStr || "（无）")
+
+      // --- ② 裸调 LLM（不用 tools 参数，纯文本交互）---
+      const result = await generateText({
+        model: deepseek("deepseek-chat"),
+        prompt,
+        temperature: 0,
+      })
+
+      // --- ③ 正则解析 Thought 和 Action ---
+      const thought = result.text.match(/Thought:\s*(.*?)(?=\nAction:|$)/s)?.[1]?.trim()
+      const action  = result.text.match(/Action:\s*(.*?)$/s)?.[1]?.trim()
+
+      if (!action) { console.log("⚠ 解析 Action 失败，退出"); break }
+
+      console.log(`🤔 Thought: ${thought}`)
+      console.log(`🎬 Action:  ${action}`)
+
+      // --- ④ 是否结束？ ---
+      if (action.startsWith("Finish[")) {
+        const answer = action.match(/Finish\[(.*)\]/s)?.[1] ?? ""
+        console.log(`🎉 Final Answer: ${answer}`)
+        return answer
+      }
+
+      // --- ⑤ 解析工具名和参数 ---
+      const parsed = action.match(/^(\w+)\[(.*)\]$/s)
+      if (!parsed) { console.log("⚠ 无效的 Action 格式，跳过"); continue }
+
+      const [, toolName, toolInput] = parsed
+      const tool = this.tools[toolName]
+
+      // --- ⑥ 执行工具 ---
+      const observation = tool
+        ? await tool.execute(toolInput)
+        : `Error: 工具 '${toolName}' 不存在`
+
+      console.log(`👀 Observation: ${observation}`)
+
+      // --- ⑦ 追加到 history（不是 messages！见 §3.3.2）---
+      this.history.push(`Action: ${action}`)
+      this.history.push(`Observation: ${observation}`)
+    }
+
+    console.log("达到最大步数，退出")
+    return null
+  }
+}
+```
+
+和 Python 版对照着看——变量名、执行顺序、正则表达式、甚至 console.log 的位置都能一一对上。唯一的区别是 `generateText` 替代了 `HelloAgentsLLM.think()`。
+
+### 3.3.2 为什么是 history 而不是 messages？
+
+注意到上面代码中，每次循环都是 `generateText({ prompt })` —— **一条全新的单轮请求**。没有 `messages: [...]` 数组，没有多轮对话。
+
+核心原因：**这版 ReAct 的循环发生在 prompt 工程层面，而非 API 的消息结构层面。**
+
+```
+Python/TS 手搓版                           AI SDK 版
+─────────────────────────────────        ─────────────────────
+每次 LLM 调用：                             messages 数组不断增长：
+                                          
+  prompt =                                messages = [
+    "工具: Search[...]"                     { role: "user", content: "几点？" },
+    "问题: 华为最新手机？"                    { role: "assistant", tool_calls: [...] },
+    "历史:                                  { role: "tool", tool_call_id: "...",
+      Action: Search[...]                     content: "{ result: 56088 }" },
+      Observation: xxx"                    { role: "assistant", content: "56,088" },
+    ← 全拼成一个字符串                      ]
+  ↓                                       ↓
+  LLM 调用（单轮）                          LLM 调用（多轮，历史在 messages 里）
+  ↓
+  正则解析 → 拿到 action
+  ↓
+  追加到 history 字符串
+  ↓
+  循环：重新拼 prompt → 再调 LLM
+```
+
+- **手搓版**：`history` 是一个字符串数组，拼进 prompt 模板的 `{history}` 位置。LLM 从 prompt 文本中"读到"上一步发生了什么。
+- **SDK 版**：工具结果作为 `role: "tool"` 消息放进 `messages` 数组。LLM 从 API 的消息结构中"看到"上一步发生了什么。
+
+手搓版不用 `messages` 是因为：每次循环的 prompt 包含了 **全部上下文**（工具列表 + 问题 + 完整历史），不需要消息数组来维护对话状态。这是一个"自包含"的单轮请求——把整个 agent 轨迹塞进一段 prompt。
+
+这也正是旧模型时代的真实做法——当模型不支持原生 function calling 时，你只能把一切信息（工具描述、历史轨迹、格式要求）全塞进一个 prompt 字符串里，然后祈祷模型按格式输出。
+
+### 3.3.3 prompt 内嵌 vs messages 数组：哪个更好？
+
+拆成两个子问题来看。
+
+**工具描述：拼字符串 vs 传 JSON Schema**
+
+```
+手搓版: prompt = "可用工具：          SDK 版: tools: { calculator: tool({...}) }
+         - Search: 搜索网页                      ↑
+         - Calculator: 计算..."        模型收到 JSON Schema
+         ↑                            { name: "calculator",
+        模型当自然语言读                   parameters: { expression: string } }
+```
+
+| | prompt 文本 | API tools 参数 |
+|---|---|---|
+| 模型理解方式 | 当自然语言读，靠语义猜测 | 结构化 schema，字段类型精确 |
+| 参数可靠性 | 正则提取，**可能格式错误** | API 层保证 JSON 合法 |
+| 复杂参数 | 很难在 prompt 里描述嵌套结构 | 天然支持嵌套 JSON Schema |
+| 模型兼容性 | **所有模型都能用** | 只支持有 function calling 的模型 |
+| Token 开销 | 吃掉 context window | 独立通道，不占 prompt token |
+
+**对话历史：每轮重发全量 vs 增量追加**
+
+```
+手搓版                                    SDK 版
+───────                                   ──────
+第 1 轮: prompt = 工具+问题+历史            messages = [user, assistant, tool...]
+         （800 tokens）→ LLM
+                                         第 2 轮: 追加到 messages 数组
+第 2 轮: prompt = 工具+问题+历史                   ↑ 只发新增部分
+         （1200 tokens）→ LLM                     （服务端缓存旧消息）
+         ↑ 每轮重发全部内容！
+```
+
+| | prompt 内嵌（每轮重发） | messages 数组（增量追加） |
+|---|---|---|
+| Token 消耗 | 线性增长，5 轮可能超 context | 仅增量，高效 |
+| 服务端优化 | 无 | 可缓存前缀，减少重复计算 |
+| 实现复杂度 | 简单：拼接字符串 | 需理解 SDK 的消息格式 |
+| 透明度 | **极高**——prompt 里能看到一切 | 黑盒——SDK 管理消息结构 |
+
+**结论**：SDK 的 messages + tools 是工程最优解，手搓版的 prompt 内嵌是教学最优解。一个让你看清每块数据如何流动，一个让你不必操心这些细节。学习时拆开看，生产时封装用。
+
 ### 3.4 完整跑一遍：Huawei 问题的数据流
 
 以"华为最新手机是什么"为例，看看两轮循环中**底层数据到底怎么流转的**：
